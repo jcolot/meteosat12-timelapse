@@ -131,6 +131,8 @@ def build(day_mid, W, H, ppr, shutter_min, out_dir, gain=1.0, mag_limit=8.0, con
     params = dict(day=day_mid.strftime("%Y-%m-%dT%H:%M"), W=W, H=H, ppr=round(ppr, 6),
                   shutter=round(shutter_min, 6), gain=gain, mag=mag_limit, contrast=contrast, psf=psf,
                   mw_cal=mwy.MAP_TO_S10, mw_sat=mwy.SATURATION, v=1)
+    if sf.SAT_LON:                                   # (0 keeps the existing cache keys)
+        params["sat_lon"] = sf.SAT_LON
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"skystrip_{day_mid:%Y%m%d}_{_key(params)}")
     if os.path.exists(path + ".json"):
@@ -152,7 +154,7 @@ def build(day_mid, W, H, ppr, shutter_min, out_dir, gain=1.0, mag_limit=8.0, con
     # star positions in the true-of-date frame at mid-day (apparent, from the satellite)
     v, t = sky.directions(day_mid)
     g = gast_deg(sky, day_mid)
-    lon_s = np.degrees(np.arctan2(v[1], v[0])) + g
+    lon_s = np.degrees(np.arctan2(v[1], v[0])) + sf.SAT_LON + g          # satellite axes -> Earth-fixed
     dec_s = np.degrees(np.arcsin(np.clip(v[2], -1, 1)))
     m = sky.vmag
     keep = (m <= mag_limit) & (np.abs(dec_s) < dmax + 0.5)

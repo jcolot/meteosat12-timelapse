@@ -42,7 +42,10 @@ A_EQ = 6_378_137.0     # WGS84 equatorial radius, m
 B_POL = 6_356_752.314  # WGS84 polar radius, m
 SWEEP = "y"            # GEOS sweep axis ("y" = MSG/MTG convention)
 HALF = 5_570_000.0     # half-width of the frame BBOX in projection metres
-SAT_LON = 0.0          # sub-satellite longitude, degrees
+# sub-satellite longitude, degrees: 0 for Meteosat-12; another geostationary
+# satellite (e.g. 140.7 for Himawari-9) via STARFIELD_SAT_LON. Frames are always
+# in this GEOS frame (sweep y, HALF, 2048 px) centred on that longitude.
+SAT_LON = float(os.environ.get("STARFIELD_SAT_LON", "0"))
 SCAN_OFFSET_MIN = 5.0  # frame time -> time the sky is rendered (mid-scan)
 
 
@@ -93,6 +96,17 @@ def earth_to_pixels(lat_deg, lon_deg, size, h=H_SAT, sweep=SWEEP, ellipsoid=True
     return col, row
 
 
+def to_sat(v):
+    """Earth-fixed (ITRS) vectors (3, ...) -> satellite axes: the same axes
+    turned about the pole so x points to the sub-satellite meridian. Every
+    direction the renderer uses (stars, bodies, Sun) is in these axes."""
+    if not SAT_LON:
+        return v
+    c, s = np.cos(np.radians(SAT_LON)), np.sin(np.radians(SAT_LON))
+    v = np.asarray(v)
+    return np.stack([c * v[0] + s * v[1], -s * v[0] + c * v[1], v[2]])
+
+
 # --- Sky model ----------------------------------------------------------------
 class Sky:
     def __init__(self, mag_limit=9.0):
@@ -137,16 +151,16 @@ class Sky:
         )
 
     def directions(self, when):
-        """Unit vectors (3, N) of all stars from the satellite, Earth-fixed axes."""
+        """Unit vectors (3, N) of all stars from the satellite, satellite axes."""
         t = self.ts.from_datetime(when)
         app = self.observer.at(t).observe(self.stars).apparent()
-        v = app.frame_xyz(itrs).au
+        v = to_sat(app.frame_xyz(itrs).au)
         return v / np.linalg.norm(v, axis=0), t
 
     def sun_dir(self, when):
-        """Unit vector from Earth's centre to the Sun, Earth-fixed axes."""
+        """Unit vector from Earth's centre to the Sun, satellite axes."""
         t = self.ts.from_datetime(when)
-        v = self.eph["earth"].at(t).observe(self.eph["sun"]).apparent().frame_xyz(itrs).au
+        v = to_sat(self.eph["earth"].at(t).observe(self.eph["sun"]).apparent().frame_xyz(itrs).au)
         return v / np.linalg.norm(v)
 
     def bodies(self, t):
@@ -154,7 +168,7 @@ class Sky:
         out = []
         obs = self.observer.at(t)
         sun_pos = obs.observe(self.eph["sun"]).apparent()
-        sun_v = sun_pos.frame_xyz(itrs).au
+        sun_v = to_sat(sun_pos.frame_xyz(itrs).au)
         for name, key, radius_km, mag in [
             ("Sun", "sun", 696_000, -26.7),
             ("Moon", "moon", 1_737.4, None),
@@ -165,7 +179,7 @@ class Sky:
             ("Saturn", "saturn barycenter", 58_232, 0.6),
         ]:
             app = obs.observe(self.eph[key]).apparent()
-            v = app.frame_xyz(itrs).au
+            v = to_sat(app.frame_xyz(itrs).au)
             d_au = np.linalg.norm(v)
             ang_r = np.arcsin(min(1.0, radius_km / (d_au * 149_597_870.7)))
             out.append(dict(name=name, v=v / d_au, ang_r=ang_r, mag=mag,

@@ -469,7 +469,7 @@ def main():
     p.add_argument("--sky-mode", choices=["strip", "direct"], default="strip",
                    help="strip: stars + Milky Way pre-rendered once per day and looked up per frame "
                         "(fast); direct: drawn per frame (the original method)")
-    p.add_argument("--atm-cache", default=os.path.join(sf.DATA, "atm_cache"),
+    p.add_argument("--atm-cache", default=os.path.join(sf.DATA, "atm_cache" + (f"_lon{sf.SAT_LON:g}" if sf.SAT_LON else "")),
                    help="where per-source-frame in-scatter fields are cached")
     p.add_argument("--night-tint", default=",".join(str(x) for x in ng.TINT),
                    help="night cloud colour R,G,B relative to blue (default %(default)s)")
