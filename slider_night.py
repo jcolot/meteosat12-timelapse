@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Give SLIDER's Himawari GeoColor night side the EUMETView GeoColour look.
+"""Give SLIDER's GeoColor night side (Himawari, GOES) the EUMETView GeoColour look.
 
-  slider_night.py IN_DIR OUT_DIR        (run with STARFIELD_SAT_LON=140.7)
+  slider_night.py IN_DIR OUT_DIR        (with STARFIELD_SAT_LON: 140.7 Himawari, -75.2 GOES-East)
 
 The renderer's night grade (nightgrade.py) was tuned on EUMETView frames:
 navy background, clouds as light above it. CIRA's GeoColor draws the night a
@@ -80,7 +80,7 @@ def grade(img, sun_dir):
 def main():
     src, dst = sys.argv[1:3]
     if not sf.SAT_LON:
-        sys.exit("set STARFIELD_SAT_LON (140.7 for Himawari-9)")
+        sys.exit("set STARFIELD_SAT_LON (140.7 Himawari-9, -75.2 GOES-19)")
     os.makedirs(dst, exist_ok=True)
     sky = sf.Sky(mag_limit=1.0)
     for f in glob.glob(os.path.join(src, "*.txt")):             # e.g. fill_gaps.py's SYNTHETIC.txt

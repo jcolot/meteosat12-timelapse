@@ -452,7 +452,7 @@ def main():
                    help="zodiacal light, relative to Leinert et al. 1998 (0 = off)")
     p.add_argument("--no-limb-fade", action="store_true",
                    help="don't dim/redden starlight grazing the Earth's atmosphere")
-    p.add_argument("--credit", help="on-screen credit line (default: EUMETSAT attribution for "
+    p.add_argument("--credit", help="on-screen credit line (default: the imagery attribution (EUMETSAT, or CIRA/JMA for Himawari) for "
                    "the frames' year, plus star/ephemeris sources)")
     p.add_argument("--no-credit", action="store_true", help="no on-screen credit (metadata is still written)")
     p.add_argument("--no-clock", action="store_true",
@@ -520,20 +520,35 @@ def main():
     print(f"{len(jobs)} intervals x {a.steps} steps -> {total} frames, "
           f"{total / a.fps:.1f} s at {a.fps} fps, {W}x{H}, {a.workers} workers")
 
-    # Attribution required by the EUMETSAT Data Policy (Art. 6.3) for Core
-    # data under CC BY 4.0: "[Contains modified] EUMETSAT [Meteosat] [data]
-    # [year]". Stars and ephemeris credited as good practice.
+    # Attribution of the Earth imagery. Meteosat: required by the EUMETSAT
+    # Data Policy (Art. 6.3) for Core data under CC BY 4.0, "[Contains
+    # modified] EUMETSAT [Meteosat] [data] [year]". Himawari (SLIDER
+    # GeoColor, STARFIELD_SAT_LON=140.7): CIRA's requested credit for Himawari
+    # imagery, "CSU/CIRA & JMA/JAXA"; GOES (-75.2): "CSU/CIRA & NOAA". Both
+    # marked modified (relit, night regraded).
+    # Stars and ephemeris credited as good practice.
     year = times[0].year
-    eumetsat = f"Contains modified EUMETSAT Meteosat data {year}"
-    credit_text = a.credit or (f"{eumetsat} (CC BY 4.0)  \u00b7  Stars: ESA Hipparcos  \u00b7  "
+    if sf.SAT_LON == 140.7:
+        source = "Himawari-9 GeoColor: CSU/CIRA & JMA/JAXA (modified)"
+        rights = "CSU/CIRA & JMA/JAXA"
+        imagery, sat = "CIRA/RAMMB SLIDER, Himawari-9 AHI GeoColor", "Himawari-9"
+    elif sf.SAT_LON == -75.2:                     # GOES-East: CIRA's credit for GOES imagery
+        source = "GOES-19 GeoColor: CSU/CIRA & NOAA (modified)"
+        rights = "CSU/CIRA & NOAA"
+        imagery, sat = "CIRA/RAMMB SLIDER, GOES-19 ABI GeoColor", "GOES-19"
+    else:
+        source = f"Contains modified EUMETSAT Meteosat data {year} (CC BY 4.0)"
+        rights = f"Contains modified EUMETSAT Meteosat data {year}, CC BY 4.0"
+        imagery, sat = "EUMETView, MTG-I1 FCI GeoColour RGB", "MTG-I1"
+    credit_text = a.credit or (f"{source}  \u00b7  Stars: ESA Hipparcos  \u00b7  "
                                f"Moon & planets: NASA/JPL DE421"
                                + ("  \u00b7  Milky Way: NASA SVS" if a.milkyway > 0 else "")
                                + ("  \u00b7  Zodiacal light: Leinert et al. 1998" if a.zodiacal > 0 else ""))
     credit = None if a.no_credit else credit_overlay(W, H, credit_text)
-    meta = ["-metadata", f"copyright={eumetsat}, CC BY 4.0",
-            "-metadata", f"comment={credit_text}. Imagery: EUMETView, MTG-I1 FCI GeoColour RGB. "
+    meta = ["-metadata", f"copyright={rights}",
+            "-metadata", f"comment={credit_text}. Imagery: {imagery}. "
                          f"Sky, interpolation and night/twilight rendering added.",
-            "-metadata", f"title=Earth from MTG-I1, {times[0]:%Y-%m-%d}"]
+            "-metadata", f"title=Earth from {sat}, {times[0]:%Y-%m-%d}"]
     if a.dump:
         os.makedirs(a.dump, exist_ok=True)
     mode = "source" if a.no_night_grade else a.look
