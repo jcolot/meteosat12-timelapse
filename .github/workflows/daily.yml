@@ -12,14 +12,14 @@ name: daily
 on:
   schedule:
     # GitHub's cron is best-effort (runs get delayed or dropped at busy times,
-    # most of all on the hour): two tries off the hour; a scheduled run whose
-    # day is already released does nothing
+    # most of all on the hour, lately by up to a day): two tries off the hour;
+    # each takes the newest day of the last 4 that has no release yet
     - cron: "41 2 * * *"
     - cron: "17 5 * * *"
   workflow_dispatch:
     inputs:
       date:
-        description: "Day to render, YYYY-MM-DD (default: yesterday, UTC)"
+        description: "Day to render, YYYY-MM-DD (default: newest unreleased of the last 4 days, UTC)"
         required: false
       source:
         description: "Frame source"
@@ -53,13 +53,25 @@ jobs:
         run: |
           d="${{ inputs.date }}"
           s="${{ inputs.source }}"
-          echo "day=${d:-$(date -u -d yesterday +%F)}" >> "$GITHUB_OUTPUT"
+          day="$d"
+          if [ -z "$day" ]; then
+            # GitHub's cron can run many hours late, so a whole UTC day can pass
+            # with no run and "yesterday" skips a day (2026-12-01 was lost so).
+            # Take the newest unreleased day of the last 4; the day after's
+            # second run then catches up the older one.
+            for k in 1 2 3 4; do
+              c=$(date -u -d "$k days ago" +%F)
+              if ! gh release view "$c" -R "${{ github.repository }}" >/dev/null 2>&1; then day=$c; break; fi
+            done
+            if [ -z "$day" ]; then
+              day=$(date -u -d yesterday +%F)
+              echo "the last 4 days are all released"; echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          echo "day=$day" >> "$GITHUB_OUTPUT"
           echo "source=${s:-raw}" >> "$GITHUB_OUTPUT"
           echo "frames_run=${{ inputs.frames_from_run }}" >> "$GITHUB_OUTPUT"
-          day=${d:-$(date -u -d yesterday +%F)}
-          if [ "${{ github.event_name }}" = schedule ] && gh release view "$day" -R "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "$day is already released"; echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
+          echo "day: $day"
 
   frames-raw:
     needs: plan

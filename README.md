@@ -67,7 +67,7 @@ uv run daily.py render --cut full --date 2026-11-08 --device mps
 
 ## Nightly on GitHub Actions
 
-`.github/workflows/daily.yml` renders yesterday (02:41 UTC, retried at 05:17 if GitHub dropped the first run) and publishes both videos
+`.github/workflows/daily.yml` renders yesterday (scheduled at 02:41 and 05:17 UTC; GitHub often starts them hours late, so each run takes the newest of the last 4 days that has no release yet, which also catches up a day a late schedule skipped) and publishes both videos
 as a release tagged with the date. The raw slots are split over 12 parallel jobs
 (download, build frames, delete, about 12 slots each), then merged, rendered (60 s
 and 15 s portrait in parallel) and released. Each raw job stops trying after 150 min;
