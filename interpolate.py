@@ -331,22 +331,82 @@ def segment_job(args):
     return i, n, time.time() - t0
 
 
+NODATA_RGB = np.array([34, 36, 41], np.float32)   # the blank disc: flat, neutral, clearly not an image
+NODATA_FADE = 0.6                                 # of an interval: real image fading out / back in
+
+
+def nodata_overlay(g, lines, opacity=0.75):
+    """(H, W, 1) alpha of the no-data message, centred on the Earth disc."""
+    from PIL import ImageDraw, ImageFont
+    font, _ = credit_font(g["W"], g["H"])
+    big = ImageFont.truetype(font.path, round(g["E"] / 30)) if hasattr(font, "path") else font
+    small = ImageFont.truetype(font.path, round(g["E"] / 44)) if hasattr(font, "path") else font
+    layer = Image.new("L", (g["W"], g["H"]), 0)
+    d = ImageDraw.Draw(layer)
+    cx, cy = g["W"] / 2, g["H"] / 2
+    d.text((cx, cy - g["E"] / 80), lines[0], font=big, fill=255, anchor="md")
+    d.text((cx, cy + g["E"] / 50), lines[1], font=small, fill=255, anchor="ma")
+    return np.asarray(layer, np.float32)[..., None] / 255.0 * opacity
+
+
+def compose(earth, when, s, cloud, ins_a, ins_b, shutter):
+    """One finished frame (uint8, no time label): the sky at `when` with the
+    Earth image `earth` (source frame size, float 0-255) relit/graded on it."""
+    alpha, sky, kw, g = G["alpha"], G["sky"], G["kw"], G["geom"]
+    if G["gpu"] is not None:
+        # per-pixel work on the GPU; catalogue, Moon, strip lookups on the CPU
+        Fg = G["gpu"]
+        acc = ss.render(G["strip"], sky, when, g["ppr"], shutter_min=shutter, tone=False, **kw)
+        B = G["backdrop"]
+        back = None
+        if B is not None:
+            mw = G["strip"].mw_s10(sky, when) if B.mw is not None else None
+            zl = B.zl.log_lowres(sky, when) if B.zl is not None else None
+            back = Fg.backdrop_tone(mw, zl)
+        ins = (1 - s) * ins_a + s * ins_b
+        el, an = Fg.relight(np.asarray(earth, np.float32), sky.sun_dir(when), ins, cloud)
+        return np.array(Fg.compose(acc, back, el, an), np.uint8)
+    if G["strip"] is not None:
+        stars = ss.render(G["strip"], sky, when, g["ppr"], shutter_min=shutter, **kw)
+    else:
+        stars, _ = sf.render(sky, when, width=g["W"], height=g["H"], ppr=g["ppr"],
+                             shutter_min=shutter, **kw)
+    sky_lin = rl.srgb_to_lin(stars)
+    if G["backdrop"] is not None:
+        # Milky Way + zodiacal light, one physical scale, in linear light
+        mw = (G["strip"].mw_s10(sky, when)
+              if G["strip"] is not None and G["backdrop"].mw is not None else None)
+        sky_lin = sky_lin + G["backdrop"].render(sky, when, mw_s10=mw)
+    if G["sky_t"] is not None:
+        sky_lin = sky_lin * G["sky_t"]
+    stars = rl.lin_to_srgb(sky_lin)
+    if G["relight"] is not None:
+        # in-scatter blended between the two cached source frames; the
+        # rest of the lighting is exact for this instant
+        ins = (1 - s) * ins_a + s * ins_b
+        earth_lin, air = G["relight"](np.asarray(earth, np.float32), sky.sun_dir(when), ins, cloud)
+        lin = (sky_lin * (1 - alpha) + place(earth_lin, g) * alpha
+               + place(air, g) * (1 - alpha))
+        frame = rl.lin_to_srgb(lin)
+    else:
+        if G["night"] is not None:
+            earth = G["night"](np.asarray(earth, np.float32), sky.sun_dir(when))
+        frame = stars * (1 - alpha) + place(earth / 255.0, g) * alpha
+    if G["credit"] is not None:
+        frame = frame * (1 - G["credit"]) + 0.92 * G["credit"]
+    return (np.clip(frame, 0, 1) * 255 + 0.5).astype(np.uint8)
+
+
 def interval(job, first=0, stride=1):
     """Render the frames for one interval [t_a, t_b): yields uint8 frames."""
-    path_a, path_b, t_a, t_b, steps, offset_min, last = job
-    ip, alpha, sky, kw, g = G["interp"], G["alpha"], G["sky"], G["kw"], G["geom"]
-    look = G["look"]
-    a = ip.extend(load(path_a))
-    b = ip.extend(load(path_b))
-    v = ip.flows(a, b)
-    # optional infrared night layers, carried along the same motion as the image
-    nl_a = nl_b = None
-    if look.get("night_fog") and G["relight"] is not None:
-        nl_a, nl_b = (ip.extend(night_layers(look, p)) for p in (path_a, path_b))
+    path_a, path_b, t_a, t_b, steps, offset_min, nodata, last = job
+    ip, g, look, sky = G["interp"], G["geom"], G["look"], G["sky"]
     off = dt.timedelta(minutes=offset_min)
     if G["relight"] is not None:
         ins_a = np.load(cache_path(look["cache"], t_a + off)).astype(np.float32)
         ins_b = np.load(cache_path(look["cache"], t_b + off)).astype(np.float32)
+    else:
+        ins_a = ins_b = None
     shutter = look["shutter"] * (t_b - t_a).total_seconds() / 60.0 / steps
     ks = range(steps + 1) if last else range(steps)
     # --stride: keep only every n-th output frame (global index first + k),
@@ -355,6 +415,40 @@ def interval(job, first=0, stride=1):
     # the time of the last real satellite frame, held through the in-between ones
     clock = G["credit"] is not None and look.get("clock", True)
     label = time_label(g["W"], g["H"], t_a) if clock else None
+
+    if nodata is not None:
+        # A gap in the satellite's own data, too long to interpolate: the real
+        # sky goes on turning over a blank disc that says what is missing.
+        # The last real image fades out at the start, the next one in at the end.
+        held = ip.extend(load(path_a if nodata["first"] else path_b)).astype(np.float32)
+        blank = np.zeros_like(held)
+        disc = G["alpha"]
+        text = nodata_overlay(g, nodata["lines"])
+        fade = max(1, round(NODATA_FADE * steps))
+        for k in ks:
+            if clock and k == steps:
+                label = time_label(g["W"], g["H"], t_b)
+            s = k / steps
+            when = t_a + (t_b - t_a) * s + off
+            f = compose(blank, when, s, None, ins_a, ins_b, shutter).astype(np.float32)
+            f = f * (1 - disc) + NODATA_RGB * disc
+            f = f * (1 - text) + 0.92 * 255 * text
+            w = (1 - smooth01(k / fade)) if nodata["first"] else smooth01((k - (steps - fade)) / fade) \
+                if nodata["final"] else 0.0
+            if w > 0:
+                real = compose(held, when, s, None, ins_a, ins_b, shutter).astype(np.float32)
+                f = w * real + (1 - w) * f
+            f = (f + 0.5).astype(np.uint8)
+            yield stamp(f, label) if label is not None else f
+        return
+
+    a = ip.extend(load(path_a))
+    b = ip.extend(load(path_b))
+    v = ip.flows(a, b)
+    # optional infrared night layers, carried along the same motion as the image
+    nl_a = nl_b = None
+    if look.get("night_fog") and G["relight"] is not None:
+        nl_a, nl_b = (ip.extend(night_layers(look, p)) for p in (path_a, path_b))
     for k in ks:
         if clock and k == steps:                       # the closing real frame of the video
             label = time_label(g["W"], g["H"], t_b)
@@ -367,51 +461,13 @@ def interval(job, first=0, stride=1):
             mu = G["relight"].mu_rows(sky.sun_dir(when))
             zen = np.degrees(np.arccos(np.clip(mu, -1, 1)))
             cloud = ng.night_cloud(np.asarray(earth, np.float32), nl, zen)
-        if G["gpu"] is not None:
-            # per-pixel work on the GPU; catalogue, Moon, strip lookups on the CPU
-            Fg = G["gpu"]
-            acc = ss.render(G["strip"], sky, when, g["ppr"], shutter_min=shutter, tone=False, **kw)
-            B = G["backdrop"]
-            back = None
-            if B is not None:
-                mw = G["strip"].mw_s10(sky, when) if B.mw is not None else None
-                zl = B.zl.log_lowres(sky, when) if B.zl is not None else None
-                back = Fg.backdrop_tone(mw, zl)
-            ins = (1 - s) * ins_a + s * ins_b
-            el, an = Fg.relight(np.asarray(earth, np.float32), sky.sun_dir(when), ins, cloud)
-            f = Fg.compose(acc, back, el, an)
-            yield stamp(np.array(f, np.uint8), label) if label is not None else f
-            continue
-        if G["strip"] is not None:
-            stars = ss.render(G["strip"], sky, when, g["ppr"], shutter_min=shutter, **kw)
-        else:
-            stars, _ = sf.render(sky, when, width=g["W"], height=g["H"], ppr=g["ppr"],
-                                 shutter_min=shutter, **kw)
-        sky_lin = rl.srgb_to_lin(stars)
-        if G["backdrop"] is not None:
-            # Milky Way + zodiacal light, one physical scale, in linear light
-            mw = (G["strip"].mw_s10(sky, when)
-                  if G["strip"] is not None and G["backdrop"].mw is not None else None)
-            sky_lin = sky_lin + G["backdrop"].render(sky, when, mw_s10=mw)
-        if G["sky_t"] is not None:
-            sky_lin = sky_lin * G["sky_t"]
-        stars = rl.lin_to_srgb(sky_lin)
-        if G["relight"] is not None:
-            # in-scatter blended between the two cached source frames; the
-            # rest of the lighting is exact for this instant
-            ins = (1 - s) * ins_a + s * ins_b
-            earth_lin, air = G["relight"](np.asarray(earth, np.float32), sky.sun_dir(when), ins, cloud)
-            lin = (sky_lin * (1 - alpha) + place(earth_lin, g) * alpha
-                   + place(air, g) * (1 - alpha))
-            frame = rl.lin_to_srgb(lin)
-        else:
-            if G["night"] is not None:
-                earth = G["night"](np.asarray(earth, np.float32), sky.sun_dir(when))
-            frame = stars * (1 - alpha) + place(earth / 255.0, g) * alpha
-        if G["credit"] is not None:
-            frame = frame * (1 - G["credit"]) + 0.92 * G["credit"]
-        f = (np.clip(frame, 0, 1) * 255 + 0.5).astype(np.uint8)
+        f = compose(earth, when, s, cloud, ins_a, ins_b, shutter)
         yield stamp(f, label) if label is not None else f
+
+
+def smooth01(x):
+    x = min(max(x, 0.0), 1.0)
+    return x * x * (3 - 2 * x)
 
 
 # --- Main ------------------------------------------------------------------------------
@@ -459,6 +515,9 @@ def main():
                    help="no UTC time bottom left (the time of the last real satellite frame)")
     p.add_argument("--body-shutter", type=float, default=1.0,
                    help="Moon/planet motion blur relative to the stars' (e.g. 0.25 keeps the crescent crisp in fast cuts)")
+    p.add_argument("--max-gap-min", type=float, default=40,
+                   help="frames further apart than this are a gap in the data: shown as missing, "
+                        "not interpolated (default %(default)s; fill_gaps.py fills shorter ones)")
     p.add_argument("--stride", type=int, default=1,
                    help="keep every n-th frame (n x faster video); pair with --shutter n*0.5 for natural motion blur")
     p.add_argument("--night-fog", help="folder of fog / low-cloud RGB frames (same names): "
@@ -505,10 +564,27 @@ def main():
     geom = canvas_geometry(mask.shape[0], cw, ch, a.earth_px)
     alpha = place(alpha_src, geom)[..., None]
 
+    # A pair of frames further apart than --max-gap-min is a gap in the data
+    # itself: it is not interpolated but shown as missing, in intervals of the
+    # usual spacing so the pace (and the clock) stay true.
+    unit = sorted(gaps)[len(gaps) // 2]
+    sat_name = {0.0: "Meteosat-12", 140.7: "Himawari-9", -75.2: "GOES-19"}.get(sf.SAT_LON, "the satellite")
     jobs = []
     for i in range(len(names) - 1):
-        jobs.append((os.path.join(a.frames, names[i]), os.path.join(a.frames, names[i + 1]),
-                     times[i], times[i + 1], a.steps, a.scan_offset, i == len(names) - 2))
+        pa, pb = os.path.join(a.frames, names[i]), os.path.join(a.frames, names[i + 1])
+        ta, tb = times[i], times[i + 1]
+        last = i == len(names) - 2
+        if (tb - ta).total_seconds() <= a.max_gap_min * 60:
+            jobs.append((pa, pb, ta, tb, a.steps, a.scan_offset, None, last))
+            continue
+        n = max(2, round((tb - ta) / unit))
+        lines = [f"No data from {sat_name}",
+                 f"{ta + unit:%H:%M}\u2013{tb - unit:%H:%M} UTC"]
+        print(f"no data {ta + unit:%H:%M}-{tb - unit:%H:%M}: {n} intervals shown as missing", flush=True)
+        for k in range(n):
+            u_a, u_b = ta + (tb - ta) * k / n, ta + (tb - ta) * (k + 1) / n
+            jobs.append((pa, pb, u_a, u_b, a.steps, a.scan_offset,
+                         dict(first=k == 0, final=k == n - 1, lines=lines), last and k == n - 1))
     idx = list(range(len(jobs)))[a.start_at:]
     jobs = jobs[a.start_at:]
     if a.limit:

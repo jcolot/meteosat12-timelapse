@@ -20,7 +20,7 @@
 
 --date defaults to yesterday (UTC).
 """
-import argparse, datetime as dt, json, os, subprocess, sys, time
+import argparse, datetime as dt, json, os, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
@@ -30,7 +30,10 @@ LAYERS = {                       # folder -> (EUMETView layer, required)
     "fog": ("mtg_fd:rgb_fog", False),
 }
 SLOTS = 145                      # 00:00 .. 24:00 every 10 min
-MIN_GEOCOLOUR = 130              # below this the day is not rendered (or, raw, falls back to EUMETView)
+MIN_GEOCOLOUR = 130              # raw: below this the day is fetched from EUMETView instead
+MIN_RENDER = 100                 # below this the day is not rendered
+MAX_FILL = 3                     # longest run of missing slots filled by motion interpolation; a
+                                 # longer gap (an outage of the satellite itself) is shown as such
 ATTEMPTS = 6                     # raw: per slot (1 GB downloads are sometimes cut short)
 MASK = os.path.join(HERE, "data", "mask.png")
 CUTS = {                         # name -> (file suffix, interpolate.py args)
@@ -90,7 +93,7 @@ def ensure_mask(day=None):
     Image.fromarray(rgba).save(MASK)
 
 
-def download(a):
+def download(a, finish=True):
     day = day_of(a)
     wd = work_dir(day)
     os.makedirs(wd, exist_ok=True)
@@ -117,7 +120,8 @@ def download(a):
     for p in pending.values():
         if p is not None and p.poll() is None:
             p.terminate()
-    gather_dir(wd, day, "EUMETView")
+    if finish:
+        gather_dir(wd, day, "EUMETView")
 
 
 def raw(a):
@@ -178,27 +182,55 @@ def gather(a):
     day = day_of(a)
     wd = work_dir(day)
     n = count(os.path.join(wd, "geocolour"))
+    source = "raw FCI Level 1c (EUMETSAT Data Store)"
     if n < MIN_GEOCOLOUR and a.fallback_min:
         print(f"only {n} raw GeoColour frames: the whole day from EUMETView instead", flush=True)
+        kept = wd + "_raw"
         if os.path.isdir(wd):
-            __import__("shutil").rmtree(wd)
+            shutil.rmtree(kept, ignore_errors=True)
+            os.rename(wd, kept)
         a.budget_min = a.fallback_min
-        download(a)
-        return
-    gather_dir(wd, day, "raw FCI Level 1c (EUMETSAT Data Store)")
+        download(a, finish=False)
+        m = count(os.path.join(wd, "geocolour"))
+        if m > n:
+            source = "EUMETView"
+            shutil.rmtree(kept, ignore_errors=True)
+        else:                     # the same slots are missing there: a gap in the satellite's own data
+            print(f"EUMETView has {m}: keeping the {n} raw frames", flush=True)
+            shutil.rmtree(wd, ignore_errors=True)
+            if os.path.isdir(kept):
+                os.rename(kept, wd)
+    gather_dir(wd, day, source)
+
+
+def gaps(d):
+    """Runs of missing 10-min slots in d (after filling): [(first, last) missing slot time]."""
+    have = {f[:13] for f in os.listdir(d) if f[:8].isdigit()} if os.path.isdir(d) else set()
+    t0 = dt.datetime.strptime(os.path.basename(os.path.dirname(d.rstrip("/"))), "%Y%m%d")
+    out, run = [], None
+    for i in range(SLOTS):
+        t = t0 + dt.timedelta(minutes=10 * i)
+        if t.strftime("%Y%m%d_%H%M") not in have:
+            run = (run[0], t) if run else (t, t)
+        elif run:
+            out.append(run)
+            run = None
+    return out + ([run] if run else [])
 
 
 def gather_dir(wd, day, source):
     ensure_mask()
     have = {name: count(os.path.join(wd, name), real=True) for name in LAYERS}
     print("frames:", have, flush=True)
-    if have["geocolour"] < MIN_GEOCOLOUR:
+    if have["geocolour"] < MIN_RENDER:
         sys.exit(f"only {have['geocolour']} GeoColour frames: not rendering this day")
-    # fill missing slots (flow midpoints, listed in SYNTHETIC.txt)
+    # fill short runs of missing slots (flow midpoints, listed in SYNTHETIC.txt);
+    # longer ones stay empty and the renderer shows them as missing data
     for name in LAYERS:
         out = os.path.join(wd, name)
         if 2 <= count(out) < SLOTS:
-            subprocess.run([PY, os.path.join(HERE, "fill_gaps.py"), out, MASK], check=True, cwd=HERE)
+            subprocess.run([PY, os.path.join(HERE, "fill_gaps.py"), out, MASK, "--max-missing", str(MAX_FILL)],
+                           check=True, cwd=HERE)
     names = lambda n: sorted(f for f in os.listdir(os.path.join(wd, n)) if f[:8].isdigit()) \
         if os.path.isdir(os.path.join(wd, n)) else []
     # infrared night layers only if they cover every GeoColour frame
@@ -207,7 +239,9 @@ def gather_dir(wd, day, source):
     for name in LAYERS:
         f = os.path.join(wd, name, "SYNTHETIC.txt")
         synth[name] = len(open(f).read().splitlines()) if os.path.exists(f) else 0
-    status = dict(day=day.isoformat(), source=source, downloaded=have, synthetic=synth, night_layers=night)
+    nodata = [f"{a:%H:%M}\u2013{b:%H:%M}" for a, b in gaps(os.path.join(wd, "geocolour"))]
+    status = dict(day=day.isoformat(), source=source, downloaded=have, synthetic=synth, night_layers=night,
+                  nodata=nodata)
     json.dump(status, open(os.path.join(wd, "status.json"), "w"), indent=1)
     print(json.dumps(status), flush=True)
 
@@ -235,13 +269,14 @@ def notes(a):
     day = day_of(a)
     st = json.load(open(os.path.join(work_dir(day), "status.json")))
     syn = st["synthetic"]["geocolour"]
+    nodata = st.get("nodata") or []
     print(f"""The Earth from **Meteosat-12 (MTG-I1)**, 36,000 km above 0°N 0°E, on {day:%-d %B %Y} (UTC),
 every 10 minutes, with the real sky behind it: stars, Moon and planets where they actually were.
 
 - `earth_{day}_4k.mp4`: 60 s, 3840×2160, 24 fps
 - `earth_{day}_4k_15s_vertical.mp4`: 15 s, 2160×3840 portrait (Shorts / Reels)
 
-Frames: {st['downloaded']['geocolour']}/145 from {st.get('source', 'EUMETView')}{f', {syn} missing slot(s) filled by motion interpolation' if syn else ''}.
+Frames: {st['downloaded']['geocolour']}/145 from {st.get('source', 'EUMETView')}{f', {syn} missing slot(s) filled by motion interpolation' if syn else ''}{f'; no data from the satellite {", ".join(nodata)} UTC, shown as a blank disc' if nodata else ''}.
 Night clouds: {'GeoColour + infrared fog / low-cloud and 10.5 µm layers' if st['night_layers'] else 'GeoColour'}.
 
 Contains modified EUMETSAT Meteosat data {day.year} (CC BY 4.0). Stars: ESA Hipparcos. Moon and planets: NASA/JPL DE421.

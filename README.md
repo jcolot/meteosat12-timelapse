@@ -73,7 +73,13 @@ as a release tagged with the date. The raw slots are split over 12 parallel jobs
 and 15 s portrait in parallel) and released. Each raw job stops trying after 150 min;
 if fewer than 130 of the 145 frames came through (a Data Store outage), the merge step
 downloads the whole day from EUMETView instead (one source per day, so the look stays
-consistent) and the release notes name the source. It needs two repository secrets:
+consistent) and the release notes name the source. Up to 3 missing slots in a row are filled by motion
+interpolation; a longer gap in the satellite's own data (both sources missing the same
+slots) is not invented: the video shows a blank disc saying "No data from Meteosat-12"
+with the missing hours, while the real sky keeps turning, and the release notes and
+YouTube description say so. A day with fewer than 100 real frames is not rendered.
+
+It needs two repository secrets:
 
 ```bash
 grep '^KEY=' .env | cut -d= -f2- | gh secret set EUMETSAT_KEY
